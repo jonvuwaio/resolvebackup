@@ -7,8 +7,14 @@ appears in the menu bar; there is nothing else to install or keep running. (Pack
 """
 from __future__ import annotations
 
+import encodings.idna  # noqa: F401  (before any thread starts: see below)
 import json
 import sys
+
+# Hostnames go through the "idna" codec (socket.gethostbyaddr, urllib). Python looks a codec up once and remembers a
+# failure for good, and in the packaged app that first lookup could race with startup threads (the QC server warm-up)
+# and fail, after which the dashboard couldn't start: "LookupError: unknown encoding: idna". Loading it here, first,
+# means it's always found.
 
 import resolve_cloud_backup as rcb
 import menubar

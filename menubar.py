@@ -131,6 +131,13 @@ def summarize(status: dict | None, offline: bool = False, denied: bool = False) 
     if state == "paused" or paused:
         return {**out, "key": "paused", "colour": "idle", "title": "Paused",
                 "detail": "Nothing is backed up until you resume"}
+    stuck = status.get("hidden_stuck") or {}
+    if stuck and state != "outside_active_hours":
+        d = f"{stuck.get('message') or 'The hidden DaVinci Resolve is not answering'}"
+        if nxt and not stuck.get("unkillable"):
+            d += f" Trying again at {nxt}"
+        return {**out, "key": "bad", "colour": "bad", "title": "Backups stopped: Resolve is stuck",
+                "detail": d, "notice": f"hidden_stuck:{stuck.get('since')}"}
     if state == "waiting_for_resolve":
         d = "Open DaVinci Resolve Studio to continue"
         if nxt:

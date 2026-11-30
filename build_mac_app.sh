@@ -32,7 +32,7 @@ ICON=()
 pyinstaller --noconfirm --clean --windowed --name "Colour Project Manager" \
   --osx-bundle-identifier com.resolvecloudbackup.app \
   --add-data "dashboard.html:." \
-  --hidden-import rumps --hidden-import AppKit --hidden-import Foundation --collect-data certifi \
+  --hidden-import encodings.idna --hidden-import stringprep --hidden-import unicodedata --hidden-import rumps --hidden-import AppKit --hidden-import Foundation --collect-data certifi \
   "${ICON[@]}" app.py
 
 # Menu bar only: no Dock icon, no app-switcher entry.

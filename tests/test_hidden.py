@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import menubar  # noqa: E402
 import resolve_cloud_backup as rcb  # noqa: E402
 from test_backup import Clock, FakePM, FakeResolve, stamp  # noqa: E402
 
@@ -169,7 +170,7 @@ class HiddenResolveTests(Base):
         self.assertEqual(self.fs.procs, {})
 
 
-class ServiceHiddenTests(Base):
+class ServiceRig(Base):
     def setUp(self):
         super().setUp()
         p = mock.patch.object(rcb.HiddenResolve, "available", staticmethod(lambda cfg: True))
@@ -193,6 +194,7 @@ class ServiceHiddenTests(Base):
                                state_dir=self.tmp, hidden_factory=lambda cfg: self.hidden(cfg),
                                processes=lambda: rcb.resolve_processes(self.fs.run), watchdog=self.watched.append)
 
+class ServiceHiddenTests(ServiceRig):
     def test_backs_up_through_a_hidden_resolve_when_none_is_open(self):
         self.pm.add([], "Promo", stamp(self.clock.t, minutes=5))
         seen = {}
@@ -268,6 +270,71 @@ ORIGINAL = f"cloud*:{A}\ndisk:Local Database\nnetwork:washdb2023_110.0.0.53\n"
 
 def dbname(uuid):
     return "db_" + uuid.replace("-", "")
+
+
+class HiddenStuckTests(ServiceRig):
+    """A hidden Resolve that never answers must not be started and force-stopped every few minutes for days
+    (it was, about 108 times a day for 10 days in Nov 2026, before the Mac froze)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ready_after = 10 ** 9   # never answers
+        self.alerts = []
+        self.svc.backup.alert = lambda *a: self.alerts.append(a)
+        self.now = 1_000_000.0
+        self.svc.wall = lambda: self.now
+
+    def run_once(self) -> float:
+        self.svc._run_cycle()
+        return (self.svc.next_run - self.now) / 60
+
+    def test_waits_longer_after_each_failed_start_and_reports_it(self):
+        waits = [self.run_once() for _ in range(7)]
+        for got, want in zip(waits, [5, 10, 20, 40, 80, 120, 120]):
+            self.assertAlmostEqual(got, want, delta=want * 0.06)
+        stuck = self.status.get("hidden_stuck")
+        self.assertEqual(stuck["fails"], 7)
+        self.assertIn("restart this Mac", stuck["message"])
+        self.assertEqual(len(self.alerts), 1)              # once, at the third
+        self.assertEqual(self.fs.procs, {})                # each one was stopped
+
+    def test_not_reported_before_three(self):
+        self.run_once()
+        self.run_once()
+        self.assertIsNone(self.status.get("hidden_stuck"))
+        self.assertEqual(self.alerts, [])
+
+    def test_an_answer_clears_it(self):
+        for _ in range(4):
+            self.run_once()
+        self.ready_after = 0
+        self.connects = 0
+        normal = self.svc._wait_after_cycle() / 60
+        self.assertAlmostEqual(self.run_once(), normal, delta=normal * 0.06)   # back to the normal schedule
+        self.assertIsNone(self.status.get("hidden_stuck"))
+        self.assertEqual(self.svc._hidden_fails, 0)
+
+    def test_one_that_cannot_be_killed_is_reported_at_once(self):
+        def kill(pid, sig):
+            if pid not in self.fs.procs:
+                raise ProcessLookupError(pid)
+            self.fs.signals.append(sig)               # but it stays
+        self.fs.kill = kill
+        self.run_once()
+        self.assertEqual(self.fs.signals[-1], signal.SIGKILL)
+        stuck = self.status.get("hidden_stuck")
+        self.assertTrue(stuck["unkillable"])
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_menu_bar_shows_it_as_a_problem(self):
+        s = menubar.summarize({"state": "waiting_for_resolve", "next_run_at": "2026-11-30T15:00:00",
+                               "hidden_stuck": {"fails": 3, "since": "2026-11-30T14:00:00",
+                                                "message": "Backups have stopped."}})
+        self.assertEqual((s["key"], s["colour"]), ("bad", "bad"))
+        self.assertIn("15:00", s["detail"])
+        alerts = menubar.Alerts()
+        self.assertIsNotNone(alerts.check(s))
+        self.assertIsNone(alerts.check(s))
 
 
 class LibraryRig(Base):

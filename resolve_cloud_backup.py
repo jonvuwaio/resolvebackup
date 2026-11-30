@@ -66,7 +66,7 @@ import vidchecker
 from resolve_worker import ResolveNotAnswering
 
 APP = "resolve-cloud-backup"
-VERSION = "1.30.1"
+VERSION = "1.31.0"
 SYSTEM = platform.system()  # "Darwin" | "Windows" | "Linux"
 log = logging.getLogger(APP)
 
@@ -847,6 +847,7 @@ class HiddenResolve:
         self._last_look = None
         self.on_exit = lambda: None   # runs once Resolve has quit, before it is reopened for the user
         self.library: str | None = None  # DbName this session asked Resolve to open, if any
+        self.unkillable = False  # set when even SIGKILL didn't end it
 
     @staticmethod
     def available(cfg: dict) -> bool:
@@ -939,8 +940,12 @@ class HiddenResolve:
             self._signal(signal.SIGTERM)
             if not self._wait_exit(20):
                 self._signal(signal.SIGKILL)
-                self._wait_exit(10)
-        log.info("Quit hidden DaVinci Resolve")
+                if not self._wait_exit(10):
+                    self.unkillable = True
+                    log.error("Hidden DaVinci Resolve (pid %s) is still there after being force-stopped; "
+                              "not starting another one", self.pid)
+        if not self.unkillable:
+            log.info("Quit hidden DaVinci Resolve")
         try:
             self.on_exit()
         except Exception:  # noqa: BLE001
@@ -1825,6 +1830,10 @@ class Service:
         self._reclaim_checked = False
         self._powering_off = False
         self._memory_warned: int | None = None
+        # Hidden Resolve launches in a row that never answered (see _note_hidden_result). Each one waits longer,
+        # so a Resolve that is stuck for good isn't started and force-stopped every few minutes for days.
+        self._hidden_fails = 0
+        self._hidden_fail_since: str | None = None
         self.hidden_factory = hidden_factory or (lambda cfg: HiddenResolve(cfg, connect=connect))
         self.processes = processes
         self.active_library = active_library or ActiveLibrary(resolve_prefs_dir() / "activedb.conf",
@@ -2112,6 +2121,7 @@ class Service:
         self._cancel_run.clear()
         self._in_cycle = True
         hidden = None
+        status = "error"
         try:
             if self.isolated:
                 self._check_own_resolve(self.processes())
@@ -2142,10 +2152,51 @@ class Service:
             self.backup.limit = Backup.no_limit
             self._in_cycle = False
             lock.release()
+        if hidden:
+            self._note_hidden_result(status, hidden.unkillable)
         retry = status in ("resolve_unavailable", "error", "no_project_manager", "backup_dir_unavailable",
                            "resolve_not_answering")
-        wait = self.cfg["retry_minutes"] * 60 if retry else self._wait_after_cycle()
+        if hidden and self._hidden_fails:
+            wait = self._hidden_retry_wait()
+        elif retry:
+            wait = self.cfg["retry_minutes"] * 60
+        else:
+            wait = self._wait_after_cycle()
         self.next_run = self.wall() + wait * random.uniform(0.95, 1.05)
+
+    HIDDEN_FAIL_STATUSES = ("resolve_unavailable", "resolve_not_answering")
+
+    def _note_hidden_result(self, status: str, unkillable: bool) -> None:
+        """Count hidden Resolve launches in a row that never answered; after alert_after_failures of them, say
+        so on the dashboard and menu bar and run alert_command once. Any answer from it clears the count."""
+        if status not in self.HIDDEN_FAIL_STATUSES and not unkillable:
+            if self._hidden_fails:
+                log.info("Hidden DaVinci Resolve is answering again after %d failed starts", self._hidden_fails)
+            self._hidden_fails, self._hidden_fail_since = 0, None
+            self.status.set(hidden_stuck=None)
+            return
+        self._hidden_fails += 1
+        if self._hidden_fail_since is None:
+            self._hidden_fail_since = _iso(self.wall())
+        limit = max(1, int(self.cfg.get("alert_after_failures") or 3))
+        if self._hidden_fails < limit and not unkillable:
+            return
+        msg = ("The hidden DaVinci Resolve won't start properly, so backups have stopped. "
+               "Quit any stuck DaVinci Resolve in Activity Monitor, or restart this Mac.")
+        if unkillable:
+            msg = ("A hidden DaVinci Resolve is stuck and can't be stopped, so backups have stopped. "
+                   "Restart this Mac.")
+        self.status.set(hidden_stuck={"fails": self._hidden_fails, "since": self._hidden_fail_since,
+                                      "unkillable": unkillable, "message": msg})
+        if self._hidden_fails == limit or unkillable:
+            log.error("%s (%d failed starts in a row since %s)", msg, self._hidden_fails, self._hidden_fail_since)
+            self.backup.alert("DaVinci Resolve (hidden)", "", self._hidden_fails, msg)
+
+    def _hidden_retry_wait(self) -> float:
+        """retry_minutes after the first failed start, doubling each time, up to retry_backoff_max_minutes."""
+        base = max(1, self.cfg.get("retry_minutes") or 5)
+        cap = max(base, self.cfg.get("retry_backoff_max_minutes") or 120)
+        return min(base * 2 ** (self._hidden_fails - 1), cap) * 60
 
     def own_export_limit(self) -> float:
         return max(1, self.cfg.get("own_resolve_export_limit_minutes") or 15) * 60

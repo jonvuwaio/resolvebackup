@@ -823,6 +823,7 @@ code.sel { user-select: all; font-size: 12px; overflow-wrap: anywhere; }
     let msg = null, bad = false;
     if (S.denied) { msg = "This page needs its access link. Open it from the menu bar icon, or run resolve_cloud_backup.py dashboard."; bad = true; }
     else if (S.offline) { msg = "Can't reach the backup service. It may have stopped or restarted. This page keeps trying."; bad = true; }
+    else if (s && s.hidden_stuck) { msg = s.hidden_stuck.message + ` (${s.hidden_stuck.fails} failed starts in a row)`; bad = true; }
     else if (s && s.last_cycle && HELP[s.last_cycle.status] && s.state !== "running") { msg = HELP[s.last_cycle.status]; bad = s.last_cycle.status !== "resolve_unavailable"; }
     else if (s && s.resolve_health && s.resolve_health.warn) msg = `DaVinci Resolve is using ${Math.round(s.resolve_health.memory_gb)} GB of memory, so backups are slow. Quit and reopen it when you can.`;
     b.hidden = !msg; b.classList.toggle("bad", bad); if (msg) b.textContent = msg;

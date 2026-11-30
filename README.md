@@ -155,8 +155,8 @@ Changes apply from the next cycle without restarting. Only the `dashboard` setti
 | `initial_lookback_days` | `7` | First run only: skip projects untouched for longer. |
 | `include` / `exclude` | `[]` | Globs or folder prefixes on `Folder/Sub/Project`. |
 | `load_to_export` | `"auto"` | What to do when a direct export fails: `never`, `auto` (load read-only → export → close, any project), `collab` (same, collaboration-mode projects only), `always`. See "Projects open elsewhere". |
-| `retry_backoff_max_minutes` | `120` | Failing projects retry after 5, 10, 20 … min, capped at this. |
-| `alert_command` | `null` | Shell command run once when a project hits `alert_after_failures` (default 3) consecutive failures. Gets `RCB_PROJECT`, `RCB_DATABASE`, `RCB_FAILURES`, `RCB_REASON`. |
+| `retry_backoff_max_minutes` | `120` | Failing projects retry after 5, 10, 20 … min, capped at this. A hidden Resolve that doesn't answer is retried the same way, from `retry_minutes`. |
+| `alert_command` | `null` | Shell command run once when a project hits `alert_after_failures` (default 3) consecutive failures. Gets `RCB_PROJECT`, `RCB_DATABASE`, `RCB_FAILURES`, `RCB_REASON`. Also run once when the hidden Resolve fails to start `alert_after_failures` times in a row (`RCB_PROJECT` is then "DaVinci Resolve (hidden)"); the dashboard and menu bar then show "Backups stopped: Resolve is stuck" until it answers again. |
 | `save_open_project` | `false` | Save the project you have open before exporting. |
 | `max_exports_per_cycle` | `50` | Remaining projects are picked up next cycle. |
 | `retention` | `24 h / 30 days, no cap` | `keep_all_hours`, `keep_daily_days`, and `max_backups`: never keep more than this many backups of each project (the newest). `0` = no limit. Applied on top of the time rules, straight away when changed. |
