@@ -905,7 +905,7 @@ class ProjectSetup:
                     row.update(status="template_missing",
                                message=problem or f"There's no template called {loc.get('template')}.")
                 elif there:
-                    row.update(status="exists", message="Already exists. Nothing will be changed there.")
+                    self._plan_fill(row, dest, tpl, values, "Already exists")
                 elif kind == "drive" and on_drive:
                     li, folder, path = on_drive
                     if li == i:  # this drive, but another client folder or spelling
@@ -917,8 +917,8 @@ class ProjectSetup:
                                    f"{path}. Pick that drive to finish it.")
                 elif kind == "extra" and any(x[0] == n_drives + i for x in seen):
                     path = next(x[2] for x in seen if x[0] == n_drives + i)
-                    row.update(status="found", path=path, message="Already there under another name. Nothing will be "
-                               "made here.")
+                    row.update(path=path)
+                    self._plan_fill(row, Path(path), tpl, values, f"Already there as {Path(path).name}", "found")
                 else:
                     row["folders"] = len(tpl)
                     if not anc[1]:
@@ -958,13 +958,30 @@ class ProjectSetup:
             locs.append(self._plan_frameio(fio, values, templates, problem, errs))
         # all or nothing: never leave a job half set up. Parts that already exist (here, or found by the job number
         # under another name) are left as they are.
-        ready = [r for r in locs if r["status"] == "ready"]
-        blocked = [r for r in locs if r["status"] not in ("ready", "exists", "found")]
+        ready = [r for r in locs if r["status"] in ("ready", "fill")]
+        blocked = [r for r in locs if r["status"] not in ("ready", "fill", "exists", "found")]
         return {"job": values["job"], "errors": errs, "warnings": warnings, "locations": locs,
                 "can_create": not errs and bool(ready) and not blocked,
                 # where the job's folder already is, so the page can pick that drive and client folder
                 "job_drive": on_drive[0] if on_drive else None, "job_client_folder": on_drive[1] if on_drive else None,
                 "job_paths": [x[2] for x in seen if x[0] < n_drives]}
+
+    def _plan_fill(self, row: dict, dest: Path, tpl: list[str], values: dict, said: str, done: str = "exists") -> None:
+        """The job's folder is there already (made by hand, or partly): only the template folders it's missing
+        will be made. Status "fill" with how many, or done (nothing to make)."""
+        ok, missing = self._on_drive(dest, lambda: [rel for rel in tpl if not (dest / fill(rel, values)).is_dir()])
+        if not ok:
+            row.update(status="not_answering", message=f"{self._drive_of(dest)} isn't answering. Check the drive or "
+                       "the network, then try again.")
+        elif not missing:
+            row.update(status=done, folders=0, message=f"{said}, with every folder. Nothing will be changed there.")
+        elif not os.access(dest, os.W_OK):
+            row.update(status="not_writable", message=f"{said}, but {len(missing)} of its folders are missing and "
+                       f"this Mac can't write to {dest}.")
+        else:
+            n = len(missing)
+            row.update(status="fill", folders=n, message=f"{said}. Only the {n} missing folder{'s' if n != 1 else ''} "
+                       "will be made.")
 
     def _plan_frameio(self, fio: dict, values: dict, templates: dict, problem, errs: dict) -> dict:
         row = {"kind": "frameio", "index": 0, "name": "Frame.io", "template": fio["template"], "on": True,
@@ -988,8 +1005,8 @@ class ProjectSetup:
         except Exception as e:  # noqa: BLE001 (frameio.FrameIOError, or anything unexpected: still blocks)
             return {**row, "status": "unreachable", "message": str(e) or "Couldn't reach Frame.io."}
         if found:
-            return {**row, "status": "exists", "message": "Already in Frame.io. Nothing will be changed there.",
-                    "url": found.get("view_url")}
+            return {**row, "status": "fill", "project_id": found.get("id"), "url": found.get("view_url"),
+                    "message": "Already in Frame.io. Only folders it's missing will be made."}
         no = (values.get("job_no") or "").lower()
         try:
             other = next((p for p in self.frameio.projects(fio["account_id"], fio["workspace_id"])
@@ -997,9 +1014,9 @@ class ProjectSetup:
         except Exception:  # noqa: BLE001 (already reached above; a failure here just means no match)
             other = None
         if other:
-            return {**row, "status": "found", "path": f"{fio['workspace'] or 'Frame.io'} / {other.get('name')}",
-                    "message": "Already in Frame.io under this name. Nothing will be made there.",
-                    "url": other.get("view_url")}
+            return {**row, "status": "fill", "path": f"{fio['workspace'] or 'Frame.io'} / {other.get('name')}",
+                    "project_id": other.get("id"), "url": other.get("view_url"),
+                    "message": "Already in Frame.io under this name. Only folders it's missing will be made there."}
         return {**row, "folders": len(tpl)}
 
     # ---- create
@@ -1015,8 +1032,8 @@ class ProjectSetup:
             results, made_here, failed = [], [], False
             job = None
             for row in p["locations"]:
-                if row["status"] != "ready":
-                    continue  # made before ("exists"): left as it is
+                if row["status"] not in ("ready", "fill"):
+                    continue  # all there already ("exists"): left as it is
                 if row["kind"] == "frameio":
                     continue  # last, once everything on the drives is made
                 if row["kind"] == "resolve":
@@ -1033,15 +1050,16 @@ class ProjectSetup:
                     res["error"] = "Not made, because another part failed."
                     continue
                 try:
-                    made = self._make(Path(row["path"]), templates[row["template"]], values)
+                    dest = Path(row["path"])
+                    existing = dest.is_dir()  # checked again now: it may have been made since the preview
+                    made = self._make(dest, templates[row["template"]], values)
                     made_here.append((res, made))
-                    res.update(ok=True, folders=len(templates[row["template"]]))
+                    res.update(ok=True, existing=existing, folders=sum(1 for d in made if dest in d.parents))
                 except OSError as e:
                     failed = True
                     res["error"] = PERMISSION_HELP if isinstance(e, PermissionError) else (
-                        "Already exists. Nothing was changed there." if isinstance(e, FileExistsError)
-                        else f"Couldn't create the folders: {e.strerror or e}.")
-            fio = next((r for r in p["locations"] if r["kind"] == "frameio" and r["status"] == "ready"), None)
+                        f"Couldn't create the folders: {e.strerror or e}.")
+            fio = next((r for r in p["locations"] if r["kind"] == "frameio" and r["status"] in ("ready", "fill")), None)
             if fio:
                 res = {"kind": "frameio", "name": "Frame.io", "path": fio["path"], "ok": False, "folders": 0,
                        "error": None, "url": None}
@@ -1051,8 +1069,12 @@ class ProjectSetup:
                 else:
                     tree = [fill(rel, values) for rel in templates[fio["template"]]]
                     try:
-                        made = self.frameio.make_project(fio["project"], tree)
-                        res.update(ok=True, folders=made["folders"], url=made.get("url"), id=made.get("id"))
+                        if fio.get("project_id"):  # there already: add only what it's missing
+                            made = self.frameio.fill_project(fio["project_id"], tree)
+                        else:  # (it also only fills in, if one appeared since the preview)
+                            made = self.frameio.make_project(fio["project"], tree)
+                        res.update(ok=True, folders=made["folders"], url=made.get("url"), id=made.get("id"),
+                                   existing=bool(made.get("existing")))
                     except Exception as e:  # noqa: BLE001 (it takes its own half-made project back)
                         failed = True
                         res["error"] = str(e) or "Frame.io failed."
@@ -1079,23 +1101,30 @@ class ProjectSetup:
                 pass
 
     def _make(self, dest: Path, tree: list[str], values: dict) -> list[Path]:
-        """Create dest and the template's folders inside it; returns what was made. On failure, removes it again."""
+        """Create dest and the template's folders inside it, leaving any already there (a job folder made by hand,
+        or partly) as they are; returns what was made. On failure, removes what it made again."""
         made: list[Path] = []
         missing = []
         anc = dest.parent
         while not anc.exists():
             missing.append(anc)
             anc = anc.parent
+        def new(d: Path) -> None:  # make d unless it's there already (made by hand, or since the preview)
+            if d.is_dir():
+                return
+            try:
+                self.mkdir(d)
+            except FileExistsError:
+                if d.is_dir():
+                    return
+                raise
+            made.append(d)
         try:
             for d in reversed(missing):  # new client folder, etc.
-                self.mkdir(d)
-                made.append(d)
-            self.mkdir(dest)  # fails if it appeared since the preview: never merge into an existing job
-            made.append(dest)
+                new(d)
+            new(dest)
             for rel in tree:
-                d = dest / fill(rel, values)
-                self.mkdir(d)
-                made.append(d)
+                new(dest / fill(rel, values))
         except OSError:
             self._remove(made)
             raise

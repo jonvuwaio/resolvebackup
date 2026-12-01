@@ -166,7 +166,7 @@ class HiddenResolveTests(Base):
         h.connect(self.cfg)
         self.fs.quit_ignored = True
         h.quit()
-        self.assertEqual(self.fs.signals, [signal.SIGTERM])
+        self.assertEqual(self.fs.signals, [signal.SIGKILL])  # SIGTERM makes Resolve crash and leave helpers
         self.assertEqual(self.fs.procs, {})
 
 
@@ -537,6 +537,24 @@ class MakeResolveProjectTests(unittest.TestCase):
         self.assertIn("WC051_WSM_Old", self.node("WSMLondon")["folders"])  # existing client folder kept
 
 
+class FindJobTests(unittest.TestCase):
+    def test_finds_a_job_under_any_folder_or_name(self):
+        pm = CreatingPM()
+        pm.add(["WSMLondon", "WC144_WSM_Zara_Deportivo"], "WC144_WSM_Zara_Deportivo_CV1", "2026-10-01 10:00:00")
+        pm.add(["Misc"], "wc144 grade test", "2026-10-01 10:00:00")       # not named for it: no
+        pm.add(["Misc", "WC144_Bits"], "Grade", "2026-10-01 10:00:00")    # in a folder named for it: yes
+        pm.add(["WSM", "WC1440_Other"], "WC1440_Other_CV1", "2026-10-01 10:00:00")  # another job number
+        pm.path = ["Misc"]
+        self.assertEqual(sorted(rcb.find_job_projects(pm, "WC144")),
+                         ["Misc/WC144_Bits/Grade", "WSMLondon/WC144_WSM_Zara_Deportivo/WC144_WSM_Zara_Deportivo_CV1"])
+        self.assertEqual(pm.path, ["Misc"])
+
+    def test_job_number(self):
+        self.assertEqual(rcb.job_number("WC146_SaatchiSaatchi_PlusNet"), "WC146")
+        self.assertEqual(rcb.job_number("WC146"), "WC146")
+        self.assertIsNone(rcb.job_number("Project_Template"))
+
+
 class NewProjectServiceTests(LibraryRig):
     """The service makes a new job's Resolve project before carrying on with backups."""
 
@@ -572,6 +590,34 @@ class NewProjectServiceTests(LibraryRig):
         rec = svc.setup.recent(1)[0]
         self.assertEqual((rec["resolve"]["state"], rec["resolve"]["detail"]), ("done", None))
         self.assertFalse(svc.setup.has_pending())
+
+    def test_not_made_again_when_made_by_hand_in_another_folder(self):
+        self.write_cfg(rotate_libraries=False, project_setup={"resolve": {
+            "enabled": True, "library": "WashOrgSrvrDB_1", "template": "Project_Template/ProjectTemplate"}})
+        svc = self.service()
+        svc.setup.create(self.FIELDS)
+        self.pm.add(["WSM", "WC105_WSM_Varley"], "WC105_WSM_Varley_CV1", "2026-10-01 10:00:00")  # someone made it
+        svc.tick()
+        rec = svc.setup.recent(1)[0]["resolve"]
+        self.assertEqual(rec["state"], "exists")
+        self.assertIn("WashOrgSrvrDB_1 / WSM/WC105_WSM_Varley/WC105_WSM_Varley_CV1", rec["message"])
+        self.assertEqual(self.made(), {})
+        self.assertEqual(self.pm.imports, [])
+        self.assertEqual(self.fs.procs, {})
+
+    def test_not_made_when_in_another_library(self):
+        self.write_cfg(rotate_libraries=False, project_setup={"resolve": {
+            "enabled": True, "library": "WashOrgSrvrDB_1", "template": "Project_Template/ProjectTemplate"}})
+        svc = self.service()
+        svc.setup.create(self.FIELDS)
+        st = svc.backup.load_state()
+        st["projects"][f"{dbname(B)}::WSM/WC105_WSM_Varley/WC105_WSM_Varley_CV1"] = {"backed_up": True}
+        svc.backup.save_state(st)
+        svc.tick()
+        rec = svc.setup.recent(1)[0]["resolve"]
+        self.assertEqual(rec["state"], "exists")
+        self.assertIn("WashOrgBackup_1 / WSM/WC105_WSM_Varley/WC105_WSM_Varley_CV1", rec["message"])
+        self.assertEqual(self.pm.imports, [])
 
     def test_in_the_users_resolve_only_on_the_right_library(self):
         self.fs.procs[42] = GUI
@@ -715,7 +761,7 @@ class SafetyTests(Base):
             self.ticks = [lambda: None, lambda: now.__setitem__(0, 1601.0)]  # in time, then over
             self.watchdog(resolve=h.pid, clock=lambda: now[0])
             self.assertNotIn(h.pid, self.fs.procs)
-            self.assertEqual(self.fs.signals, [signal.SIGTERM])
+            self.assertEqual(self.fs.signals, [signal.SIGKILL])
         self.assertTrue(t.fired)
         self.assertFalse(limit.path.exists())
         with limit(h.pid, 600, "making Y") as t:
@@ -843,3 +889,38 @@ class ScheduleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StrayTests(unittest.TestCase):
+    """Leftovers of a crashed Resolve hold its scripting port; they're found and stopped."""
+
+    PS = ("  100     1 /Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/MacOS/Resolve -reportCrash /tmp/x -versionUpdate\n"
+          "  101     1 fuscript -s\n"
+          "  102   300 fuscript -s\n"                       # still has its Resolve: left alone
+          "  300     1 /Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/MacOS/Resolve\n"
+          "  400     1 /usr/bin/something fuscript\n")
+
+    def run_ps(self, cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout=self.PS, stderr="")
+
+    def test_finds_crash_reporter_and_orphaned_fuscript(self):
+        self.assertEqual([p for p, _ in rcb.resolve_strays(self.run_ps)], [100, 101])
+
+    def test_clear_kills_them(self):
+        killed = []
+        with self.assertLogs(rcb.log, "WARNING"):
+            n = rcb.clear_resolve_strays(self.run_ps, lambda pid, sig: killed.append((pid, sig)))
+        self.assertEqual(n, 2)
+        self.assertEqual(killed, [(100, signal.SIGKILL), (101, signal.SIGKILL)])
+
+    def test_force_stop_clears_strays(self):
+        fs = FakeOS()
+        h = rcb.HiddenResolve({"background_resolve": True}, popen=fs.popen, run=fs.run, kill=fs.kill,
+                              sleep=lambda s: None, clock=itertools.count().__next__)
+        h.launch()
+        fs.procs[900] = "fuscript -s"                     # FakeOS ps has no ppid column, so add one via run
+        ps = "".join(f"{p:>6} {1 if 'fuscript' in a else 0:>5} {a}\n" for p, a in fs.procs.items())
+        h.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=ps, stderr="")
+        self.assertTrue(h.force_stop())
+        self.assertEqual(fs.procs, {})
+        self.assertEqual(fs.signals, [signal.SIGKILL, signal.SIGKILL])

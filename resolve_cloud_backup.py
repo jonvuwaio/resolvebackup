@@ -66,7 +66,7 @@ import vidchecker
 from resolve_worker import ResolveNotAnswering
 
 APP = "resolve-cloud-backup"
-VERSION = "1.31.0"
+VERSION = "1.33.0"
 SYSTEM = platform.system()  # "Darwin" | "Windows" | "Linux"
 log = logging.getLogger(APP)
 
@@ -449,6 +449,45 @@ def open_path(pm, path: list[str]) -> bool:
     return all(pm.OpenFolder(n) for n in path)
 
 
+_JOB_NO_RE = re.compile(r"^([A-Za-z]{1,3}\d{3,5})(?:_|$)")
+
+
+def job_number(name: str | None) -> str | None:
+    """"WC146" from "WC146_SaatchiSaatchi_PlusNet_PlussoDarts" (upper case), or None."""
+    m = _JOB_NO_RE.match(name or "")
+    return m.group(1).upper() if m else None
+
+
+def path_has_job(path: str, no: str) -> bool:
+    """True if a project, or any folder it's in, is named for job number no ("Client/WC146_X/WC146_X_CV1")."""
+    return any(job_number(part) == no for part in path.split("/"))
+
+
+def find_job_projects(pm, no: str, limit: int = 20) -> list[str]:
+    """Every project in the open library ("Folder/…/Project") for job number no, whatever its folder, name or
+    spelling: one made by hand counts too. Up to limit of them. The current folder is put back afterwards."""
+    orig = current_folder_path(pm)
+    hits: list[str] = []
+
+    def walk(path: list[str], depth: int) -> None:
+        if depth > 12 or len(hits) >= limit:
+            return
+        for name in pm.GetProjectListInCurrentFolder() or []:
+            full = "/".join(path + [name])
+            if path_has_job(full, no):
+                hits.append(full)
+        for sub in pm.GetFolderListInCurrentFolder() or []:
+            if pm.OpenFolder(sub):
+                walk(path + [sub], depth + 1)
+                pm.GotoParentFolder()
+    try:
+        pm.GotoRootFolder()
+        walk([], 0)
+    finally:
+        goto_path(pm, orig)
+    return hits[:limit]
+
+
 def make_resolve_project(pm, job: dict, tmp_dir: Path, template_drp: Path | None = None) -> dict:
     """Copy the template project into job["folder"] as job["project"], by exporting the template and importing it
     under the new name. Nothing is ever opened, so this works in the hidden Resolve and never touches the project
@@ -526,6 +565,41 @@ def resolve_processes(run=subprocess.run) -> list[tuple[int, str]]:
         if pid.isdigit() and _RESOLVE_PROC_RE.search(args) and " -reportCrash" not in args:
             procs.append((int(pid), args.strip()))
     return procs
+
+
+def resolve_strays(run=subprocess.run) -> list[tuple[int, str]]:
+    """Leftovers of a DaVinci Resolve that died abruptly: its crash-report helper (Resolve -reportCrash) and its
+    scripting server (fuscript -s) left without a parent. Both keep Resolve's scripting port (15000) open, so
+    every Resolve started after that can't take scripting calls ("Unable to open listener socket for external
+    communication" in Resolve's log) until they go: that stopped the backups for days in Nov 2026."""
+    try:
+        out = run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    strays = []
+    for line in (out or "").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        pid, ppid, args = int(parts[0]), int(parts[1]), parts[2].strip()
+        exe = args.split(" -", 1)[0]
+        if (_RESOLVE_PROC_RE.search(args) and " -reportCrash" in args) or \
+                (ppid == 1 and exe.rsplit("/", 1)[-1] == "fuscript"):
+            strays.append((pid, args))
+    return strays
+
+
+def clear_resolve_strays(run=subprocess.run, kill=os.kill) -> int:
+    """Stop what resolve_strays finds; how many there were."""
+    strays = resolve_strays(run)
+    for pid, args in strays:
+        log.warning("Stopping a leftover of a DaVinci Resolve that was force-stopped or crashed (pid %s: %s); "
+                    "it blocks scripting in the next Resolve", pid, args[:120])
+        try:
+            kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(strays)
 
 
 def front_app_pid(run=subprocess.run) -> int | None:
@@ -714,6 +788,7 @@ def pid_alive(pid: int) -> bool:
 WATCHDOG_FLAG = "--rcb-watchdog"
 DEADLINE_FILE = "hidden_deadline.json"
 PROJECT_LIMIT = 60    # seconds the hidden Resolve gets to make a new project (normally about 15)
+FIND_LIMIT = 180      # seconds the hidden Resolve gets to list a library, looking for a job made already
 EXPORT_LIMIT = 180    # ...and to back up one project (normally well under a minute)
 
 
@@ -809,11 +884,7 @@ def run_watchdog(arg: str, alive=pid_alive, sleep=time.sleep, hidden_factory=Non
         if over:
             log.warning("The hidden DaVinci Resolve stopped answering while %s (over %d s); stopping it",
                         over.get("what", "working"), over.get("seconds", 0))
-            h = hidden()
-            h._signal(signal.SIGTERM)
-            if not h._wait_exit(20):
-                h._signal(signal.SIGKILL)
-                h._wait_exit(10)
+            hidden().force_stop()
             continue  # the app sees it gone and tidies up as usual
         sleep(1)
     log.warning("Colour Project Manager stopped while a hidden DaVinci Resolve was running; quitting it")
@@ -937,13 +1008,7 @@ class HiddenResolve:
                 log.debug("Resolve.Quit() raised: %s", e)
         if not self._wait_exit(self.QUIT_TIMEOUT):
             log.warning("Hidden DaVinci Resolve didn't quit; stopping it")
-            self._signal(signal.SIGTERM)
-            if not self._wait_exit(20):
-                self._signal(signal.SIGKILL)
-                if not self._wait_exit(10):
-                    self.unkillable = True
-                    log.error("Hidden DaVinci Resolve (pid %s) is still there after being force-stopped; "
-                              "not starting another one", self.pid)
+            self.force_stop()
         if not self.unkillable:
             log.info("Quit hidden DaVinci Resolve")
         try:
@@ -958,9 +1023,29 @@ class HiddenResolve:
             except (OSError, subprocess.SubprocessError) as e:
                 log.warning("Could not open DaVinci Resolve: %s", e)
 
-    def _signal(self, sig) -> None:
+    def force_stop(self) -> bool:
+        """Stop a Resolve that won't quit, with SIGKILL, along with its scripting server. Not SIGTERM: that makes
+        Resolve crash, which pops up a crash report and leaves its crash reporter and fuscript running, holding
+        the scripting port so the next Resolve can't be scripted. True once it has gone."""
+        self._signal(signal.SIGKILL, group=True)
+        gone = self._wait_exit(10)
+        if not gone:
+            self.unkillable = True
+            log.error("Hidden DaVinci Resolve (pid %s) is still there after being force-stopped; "
+                      "not starting another one", self.pid)
+        clear_resolve_strays(self.run, self.kill)
+        return gone
+
+    def _signal(self, sig, group: bool = False) -> None:
         if self.pid is None:
             return
+        if group:  # launched with start_new_session, so it leads a process group with its fuscript
+            try:
+                if os.getpgid(self.pid) == self.pid:
+                    self.kill(-self.pid, sig)
+                    return
+            except OSError:
+                pass
         try:
             self.kill(self.pid, sig)
         except OSError:
@@ -2011,6 +2096,7 @@ class Service:
             self._mark_hidden(h.pid)
             self.watchdog(h.pid)
             return h
+        clear_resolve_strays(self.run)  # anything left holding the scripting port would make this start fail
         lib = self._next_library() if self.cfg.get("rotate_libraries") else None
         if lib and self.active_library.point_at(library_uuid(lib)):
             h.library = lib
@@ -2286,6 +2372,28 @@ class Service:
             if cur != db:
                 return fail(f"Resolve has {names.get(cur, cur) or 'another library'} open, not {job['library']}. "
                             "Switch library in Resolve's Project Manager, or close Resolve, then press Retry.")
+            no = job_number(job.get("job")) or job_number(job["project"])
+            if no:  # made already, perhaps by hand under another folder or name: never make a second one
+                self.setup.update_job(job["id"], detail=f"Checking {job['library']} for {no}")
+                with self._limits(h.pid if h else None, FIND_LIMIT if h else self.own_export_limit(),
+                                  f"looking for {no} in {job['library']}") as t:
+                    live = find_job_projects(pm, no)
+                if t.fired:
+                    return fail(f"DaVinci Resolve stopped answering while checking {job['library']} for {no}, so "
+                                "nothing was made. Press Retry.")
+                target = "/".join(job["folder"] + [job["project"]])
+                if target in live:
+                    return {"state": "exists", "message": "A project with this name is already there. Nothing was "
+                            "changed."}
+                elsewhere = [f"{names.get(d, d)} / {path}" for d, _, path in
+                             (k.partition("::") for k in self.backup.load_state()["projects"])
+                             if d != db and path_has_job(path, no)]  # other libraries, as of their last backup
+                hits = [f"{job['library']} / {x}" for x in live] + sorted(elsewhere)
+                if hits:
+                    more = f" (and {len(hits) - 1} more)" if len(hits) > 1 else ""
+                    log.warning("Not making %s: %s is already in Resolve as %s", job["project"], no, "; ".join(hits))
+                    return {"state": "exists", "message": f"{no} is already in Resolve as {hits[0]}{more}, so "
+                            "nothing was made. If that's not this job, rename it, then make the job again."}
             self.setup.update_job(job["id"], detail="Making the project")
             with tempfile.TemporaryDirectory() as tmp:
                 src = None

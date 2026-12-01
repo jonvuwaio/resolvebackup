@@ -81,12 +81,17 @@ class FakeFrameIO:
                              "links": {"next": f"/v4/accounts/{ACC}/workspaces?after=xyz"}}
         if p == f"/v4/accounts/{ACC}/workspaces/{WS}/projects":
             if method == "GET":
-                return 200, {}, {"data": [{"id": k, "name": v["name"], "view_url": f"https://frame/{k}"}
+                return 200, {}, {"data": [{"id": k, "name": v["name"], "view_url": f"https://frame/{k}",
+                                           "root_folder_id": v["root_folder_id"]}
                                           for k, v in self.projects.items()], "links": {"next": None}}
             pid, root = self._id("p"), self._id("f")
             self.projects[pid] = {"name": data["data"]["name"], "root_folder_id": root}
             return 201, {}, {"data": {"id": pid, "root_folder_id": root, "name": data["data"]["name"],
                                       "view_url": f"https://frame/{pid}"}}
+        if p.startswith(f"/v4/accounts/{ACC}/folders/") and p.endswith("/children") and method == "GET":
+            parent = p.split("/")[5]
+            return 200, {}, {"data": [{"id": k, "name": v[1], "type": "folder"} for k, v in self.folders.items()
+                                      if v[0] == parent], "links": {"next": None}}
         if p.startswith(f"/v4/accounts/{ACC}/folders/") and method == "POST":
             parent = p.split("/")[5]
             proj = next((k for k, v in self.projects.items() if v["root_folder_id"] == parent), None) or \
@@ -275,8 +280,9 @@ class ApiCallTests(unittest.TestCase):
         self.assertEqual(r["url"], f"https://frame/{r['id']}")
         self.assertEqual(self.fake.tree(r["id"]), sorted(tree))
         self.assertTrue(all(s == frameio.FOLDER_GAP for s in self.f.slept))  # kept under 3 a second
-        with self.assertRaises(frameio.FrameIOError):
-            self.f.make_project("WC105_A_B", tree)  # never a second project with the same name
+        again = self.f.make_project("WC105_A_B", tree)  # never a second project with the same name
+        self.assertEqual((again["id"], again["existing"], again["folders"]), (r["id"], True, 0))
+        self.assertEqual(len(self.fake.projects), 1)
 
     def test_failure_part_way_removes_the_project(self):
         self.fake.fail_folder_at = 2
@@ -410,10 +416,12 @@ class SetupWithFrameIOTests(unittest.TestCase):
         self.fake.projects["p-other"] = {"name": "WC1050_Other", "root_folder_id": "r-x"}  # another number
         p = self.s.plan(FIELDS, 0)
         row = self.row(p)
-        self.assertEqual((row["status"], row["path"]), ("found", "Jobs / wc105 Saatchi Plusso"))
+        self.assertEqual((row["status"], row["path"]), ("fill", "Jobs / wc105 Saatchi Plusso"))
         self.assertTrue(p["can_create"])  # the drive folders are still made
-        self.s.create(FIELDS, 0)
+        r = self.s.create(FIELDS, 0)
         self.assertEqual(len(self.fake.projects), 2)  # no second Frame.io project
+        self.assertEqual((r["results"][-1]["existing"], r["results"][-1]["folders"]), (True, 5))
+        self.assertEqual(self.fake.tree("p-old"), ["Grade", "Online", "VFX", "VFX/FROM_VFX", "VFX/TO_VFX"])
         del self.fake.projects["p-old"]
         self.f._cache.clear()
         self.s._scan_cache = None
@@ -434,18 +442,35 @@ class SetupWithFrameIOTests(unittest.TestCase):
         self.assertEqual(self.fake.tree(pid), ["Grade", "Online", "VFX", "VFX/FROM_VFX", "VFX/TO_VFX"])
         self.assertTrue(self.job_dir.is_dir())
         self.assertEqual(self.s.recent(1)[0]["locations"][-1]["url"], f"https://frame/{pid}")
-        p = self.s.plan(FIELDS, 0)  # made: shows as already there, with a link
-        self.assertEqual(self.row(p)["status"], "exists")
+        p = self.s.plan(FIELDS, 0)  # made: shows as already there (any missing folders would be added), with a link
+        self.assertEqual(self.row(p)["status"], "fill")
+        again = self.s.create(FIELDS, 0)  # nothing missing anywhere: nothing more is made
+        self.assertEqual(again["results"][-1]["folders"], 0)
+        self.assertEqual(len(self.fake.folders), 5)
         self.assertEqual(self.row(p)["url"], f"https://frame/{pid}")
 
-    def test_existing_frameio_project_is_left_alone(self):
+    def test_existing_frameio_project_gets_only_its_missing_folders(self):
         self.f.keychain.set("refresh_token", "rt-1")
         self.fake.projects["p-0"] = {"name": "WC105_Saatchi_Plusnet_Plusso", "root_folder_id": "f-0"}
+        self.fake.folders["f-g"] = ("f-0", "grade", "p-0")        # made by hand (any case)
+        self.fake.folders["f-v"] = ("f-0", "VFX", "p-0")
+        self.fake.folders["f-t"] = ("f-v", "TO_VFX", "p-0")
         r = self.s.create(FIELDS, 0)
         self.assertTrue(r["ok"], r)
-        self.assertFalse(any(x["kind"] == "frameio" for x in r["results"]))
+        fio = r["results"][-1]
+        self.assertEqual((fio["kind"], fio["existing"], fio["folders"]), ("frameio", True, 2))
         self.assertEqual(len(self.fake.projects), 1)
+        self.assertEqual(self.fake.tree("p-0"), ["Online", "VFX", "VFX/FROM_VFX", "VFX/TO_VFX", "grade"])
         self.assertTrue(self.job_dir.is_dir())
+
+    def test_project_made_since_the_preview_is_filled_not_doubled(self):
+        self.f.keychain.set("refresh_token", "rt-1")
+        tree = ["Grade", "Online", "VFX", "VFX/FROM_VFX", "VFX/TO_VFX"]
+        self.fake.projects["p-0"] = {"name": "N", "root_folder_id": "f-0"}
+        self.fake.folders["f-g"] = ("f-0", "Grade", "p-0")
+        made = self.f.make_project("N", tree)
+        self.assertEqual((made["existing"], made["folders"]), (True, 4))
+        self.assertEqual(len(self.fake.projects), 1)
 
     def test_frameio_failure_takes_back_the_folders(self):
         self.f.keychain.set("refresh_token", "rt-1")

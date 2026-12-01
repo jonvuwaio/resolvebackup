@@ -248,13 +248,14 @@ class SetupTests(unittest.TestCase):
         self.s._scan_cache = None
         p = self.s.plan({"job": "WC084_Ladbible_GoogleGemini", "client_folder": "Ladbible"}, 0)
         st = {r["kind"]: r["status"] for r in p["locations"]}
-        self.assertEqual(st, {"drive": "ready", "extra": "found", "resolve": "found"})
+        self.assertEqual(st, {"drive": "ready", "extra": "fill", "resolve": "found"})
         self.assertIn("LadBible/WC084_Ladbible_GoogleGemini", next(r for r in p["locations"] if r["kind"] == "resolve")["message"])
         self.assertTrue(p["can_create"])
         r = self.s.create({"job": "WC084_Ladbible_GoogleGemini", "client_folder": "Ladbible"}, 0)
-        self.assertEqual([x["kind"] for x in r["results"]], ["drive"])  # only the missing part
+        self.assertEqual([x["kind"] for x in r["results"]], ["drive", "extra"])
         self.assertIsNone(r.get("resolve"))
         self.assertFalse((vol / "WashDeliverables/Deliverables/Projects/WC084_Ladbible_GoogleGemini").exists())
+        self.assertTrue((vol / "WashDeliverables/Deliverables/Projects/WC084_LadBible_Gemini/WIPs").is_dir())  # filled in
 
     def test_create_makes_the_tree_and_records_it(self):
         r = self.s.create(FIELDS, 0)
@@ -281,11 +282,30 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.rig.vol / "Colour-3-Raid/Projects/SaatchiSaatchi").exists())
 
     def test_a_part_that_exists_is_left_alone_and_the_rest_made(self):
-        (self.rig.vol / "WashDeliverables/Deliverables/Projects/WC105_Saatchi_Plusnet_Plusso").mkdir()
+        d = self.rig.vol / "WashDeliverables/Deliverables/Projects/WC105_Saatchi_Plusnet_Plusso"
+        (d / "Extra").mkdir(parents=True)                               # made by hand, without WIPs
+        (d / "Extra" / "cut_v1.mov").write_text("x")                    # someone's work: left alone
+        p = self.s.plan(FIELDS, 0)
+        extra = next(x for x in p["locations"] if x["kind"] == "extra")
+        self.assertEqual(extra["status"], "fill")
         r = self.s.create(FIELDS, 0)
         self.assertTrue(r["ok"], r)
-        self.assertEqual([x["kind"] for x in r["results"]], ["drive"])
-        self.assertFalse(any((self.rig.vol / "WashDeliverables/Deliverables/Projects/WC105_Saatchi_Plusnet_Plusso").iterdir()))
+        res = {x["kind"]: x for x in r["results"]}
+        self.assertTrue(res["extra"]["existing"])
+        self.assertEqual(res["extra"]["folders"], extra["folders"])     # just the missing ones
+        self.assertTrue((d / "Extra" / "cut_v1.mov").exists())
+        self.assertTrue((d / "WIPs").is_dir())
+        self.assertEqual([x["status"] for x in self.s.plan(FIELDS)["locations"]], ["exists", "exists"])
+
+    def test_job_folder_made_since_the_preview_is_filled_in(self):
+        p = self.s.plan(FIELDS, 0)
+        self.assertEqual([x["status"] for x in p["locations"]], ["ready", "ready"])
+        (self.rig.vol / "Colour-3-Raid/Projects/SaatchiSaatchi/WC105_Saatchi_Plusnet_Plusso/GRADE").mkdir(parents=True)
+        r = self.s.create(FIELDS, 0)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["results"][0]["existing"])
+        job = self.rig.vol / "Colour-3-Raid/Projects/SaatchiSaatchi/WC105_Saatchi_Plusnet_Plusso"
+        self.assertTrue((job / "GRADE/SOURCE").is_dir())
 
     def test_failure_in_a_later_part_takes_back_the_earlier_ones(self):
         self.rig.cfg["project_setup"]["resolve"] = {"enabled": True, "library": "L", "template": "T/Tpl"}

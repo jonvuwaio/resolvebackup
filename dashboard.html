@@ -299,6 +299,7 @@ body.open #drawer { transform: none; visibility: visible; }
 .chip.ready i { background: var(--ok); } .chip.waiting i { background: var(--faint); } .chip.exists i, .chip.drive_missing i, .chip.template_missing i, .chip.not_writable i { background: var(--wait); }
 .chip.exists, .chip.drive_missing, .chip.template_missing, .chip.not_writable { color: var(--wait); }
 .chip.found i { background: var(--wait); } .chip.found { color: var(--wait); }
+.chip.fill i { background: var(--ok); }
 .chip.elsewhere i, .chip.library_missing i { background: var(--bad); } .chip.elsewhere, .chip.library_missing { color: var(--bad); }
 .tree { margin: 6px 0 0; padding: 8px 12px; background: var(--bg); border: 1px solid var(--line-soft); border-radius: 4px; font-size: 12.5px; color: var(--dim); max-height: 260px; overflow: auto; white-space: pre; }
 details summary { cursor: pointer; color: var(--dim); }
@@ -1132,7 +1133,7 @@ code.sel { user-select: all; font-size: 12px; overflow-wrap: anywhere; }
   // ---------- new project ----------
   const NP = { data: null, drive: null, jobId: null, clientTouched: false, touched: new Set(), showAll: false,
                timer: null, seq: 0, plan: null, busy: false, done: false, editInitial: null, opener: null };
-  const STATUS_WORD = { ready: "Ready", waiting: "Waiting for the job details", exists: "Already exists",
+  const STATUS_WORD = { ready: "Ready", waiting: "Waiting for the job details", exists: "Already exists", fill: "Missing folders will be made",
                         drive_missing: "Drive not connected", template_missing: "Template missing", not_writable: "Can't write here",
                         not_answering: "Drive not answering", not_connected: "Frame.io not connected", not_set_up: "Workspace not chosen", library_missing: "Database not found", found: "Already there", elsewhere: "Already elsewhere", unreachable: "Frame.io didn't answer" };
   const TYPED = "__typed__", NEWC = "__new__";
@@ -1341,7 +1342,7 @@ code.sel { user-select: all; font-size: 12px; overflow-wrap: anywhere; }
     if (!p.locations.length) $("npWhere").append(h("li", { class: "none" }, "Add a project drive to start."));
     if (!NP.done) {
       $("npCreate").disabled = !p.can_create || NP.busy;
-      const blocked = ok && p.locations.some((r) => !["ready", "exists", "found"].includes(r.status));
+      const blocked = ok && p.locations.some((r) => !["ready", "fill", "exists", "found"].includes(r.status));
       if (!NP.busy) { $("npMsg").className = "msg-line" + (blocked ? " bad" : ""); $("npMsg").textContent = blocked ? "Everything above has to be ready before the job is made." : ""; }
     }
   }
@@ -1550,7 +1551,8 @@ code.sel { user-select: all; font-size: 12px; overflow-wrap: anywhere; }
       const r = await api("/api/project-setup/create", { fields: npFields(), drive: NP.drive, library: npLib() });
       if (r.results) {
         $("npResults").replaceChildren(...r.results.map((x) => h("li", { class: x.ok ? "" : "bad" },
-          x.ok ? (x.kind === "frameio" ? `Frame.io: made the project with ${plural(x.folders, "folder")}` : `${x.name}: made ${plural(x.folders, "folder")}`) : `${x.name}: nothing made`,
+          x.ok ? (x.existing ? `${x.kind === "frameio" ? "Frame.io" : x.name}: ${x.folders ? `already there, added ${plural(x.folders, "missing folder")}` : "already there with every folder"}`
+                : x.kind === "frameio" ? `Frame.io: made the project with ${plural(x.folders, "folder")}` : `${x.name}: made ${plural(x.folders, "folder")}`) : `${x.name}: nothing made`,
           h("small", {}, x.ok ? (x.url ? h("a", { href: x.url, target: "_blank", rel: "noopener" }, x.path) : x.path) : (x.error || "")))));
         if (r.resolve) $("npResults").append(h("li", { id: "npRv" }));
         $("npResults").hidden = false; NP.done = true; NP.jobId = r.id; NP.jobName = r.job;

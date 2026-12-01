@@ -224,6 +224,11 @@ about 80 seconds hidden against about 17 minutes through an open Resolve.
   has run for 1 minute (making a new project, normally about 15 s) or 3 minutes (backing up one project). Such a call freezes the
   whole app, dashboard included, so the limit is kept by the watchdog, not the app. The check or new project then
   fails and is retried as usual; Retry on a new project never makes a second copy.
+- **A stuck hidden Resolve is stopped with SIGKILL, with its `fuscript` scripting server.** SIGTERM makes Resolve
+  crash, which shows a crash report and leaves its crash reporter (`Resolve -reportCrash`) and an orphaned
+  `fuscript -s` holding Resolve's scripting port 15000. Every Resolve started after that logs "Unable to open
+  listener socket for external communication" and never answers scripts. Any such leftovers are also cleared
+  before each hidden start.
 - **If the hidden Resolve crashes,** the check ends and your library choice is put back straight away. Resolve may
   show its own crash-report window.
 - **If the power goes,** your library choice is put back when the app next starts (at login). Open Resolve before
@@ -287,7 +292,8 @@ DaVinci Resolve project with the bins, and its Frame.io project with the review 
    newest backup of the template project, so it needs to have been backed up once.
 3. Check the list of what the job gets and press **Create project**. It's all or nothing: Create stays off until
    every part can be made (a drive that isn't connected blocks it), and if one part fails, what that attempt made
-   elsewhere is taken back. A part that already exists is left alone, so a job missing one part can be finished.
+   elsewhere is taken back. A part that already exists keeps everything in it; only what it's missing is made,
+   so a job missing one part, or a few folders, can be finished.
 
 **The Resolve project** (for example `WC105_WSM_Varley_Spring26_CV1` in the library's
 `WSMLondon/WC105_WSM_Varley_Spring26` folder) is a copy of your template project (`Project_Template/ProjectTemplate`),
@@ -330,7 +336,12 @@ template there changes every job made after. Placeholders such as `{job}` work i
 **Finishing a job that's partly there.** Each part is looked for by the job's number (e.g. `WC092`), not just
 its exact name, so a part made earlier under another name or spelling is found: the job's folder on any project
 drive and in any client folder, its Deliverables folder, its Resolve project in any database (from the backup
-record), and its Frame.io project. Parts found are shown and left alone, and only the missing ones are made.
+record), and its Frame.io project. Nothing already there is changed or made twice: a job folder or Frame.io
+project that's there (made by hand, or only partly) just gets the template folders it doesn't have yet, matched
+by name (Frame.io ignoring case). Everything is checked again at the moment of making, so a folder or project made
+by hand after the preview is filled in, not doubled. The Resolve project is never made twice: just before making
+it, the target library is searched live for any project for that job number (in any folder, under any name), and
+the other libraries are checked in the backup record; if one is found, nothing is made and the job says where.
 Picking a job that's already on a drive picks that drive and client folder for you; making a second job folder on
 another drive or in another client folder is refused, with where the job already is.
 

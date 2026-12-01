@@ -427,25 +427,20 @@ class FrameIO:
         return next((p for p in self.projects(c["account_id"], c["workspace_id"], fresh) if p.get("name") == name), None)
 
     def make_project(self, name: str, folders: list[str]) -> dict:
-        """Make the project and its folders (parents first). On failure, deletes the project again and raises."""
+        """Make the project and its folders (parents first). On failure, deletes the project again and raises.
+        If a project by that name is there already (made by hand since the preview), only its missing folders
+        are added."""
         c = self.cfg()
         acc, ws = c["account_id"], c["workspace_id"]
-        if self.find_project(name, fresh=True):
-            raise FrameIOError(f"A Frame.io project called {name} already exists.")
+        there = self.find_project(name, fresh=True)
+        if there:
+            return self.fill_project(there["id"], folders)
         p = self.request("POST", f"/v4/accounts/{acc}/workspaces/{ws}/projects", {"data": {"name": name}}).get("data") or {}
         self._cache.pop((acc, ws), None)
         if not p.get("id") or not p.get("root_folder_id"):
             raise FrameIOError("Frame.io didn't say which project it made.")
         try:
-            ids = {"": p["root_folder_id"]}
-            for rel in folders:
-                parent, _, leaf = rel.rpartition("/")
-                self.sleep(FOLDER_GAP)
-                f = self.request("POST", f"/v4/accounts/{acc}/folders/{ids[parent]}/folders",
-                                 {"data": {"name": leaf}}).get("data") or {}
-                if not f.get("id"):
-                    raise FrameIOError(f"Frame.io didn't make the folder {rel}.")
-                ids[rel] = f["id"]
+            self._make_folders(acc, p["root_folder_id"], folders, look=False)
         except FrameIOError as e:
             try:
                 self.request("DELETE", f"/v4/accounts/{acc}/projects/{p['id']}")
@@ -453,7 +448,52 @@ class FrameIO:
                 raise FrameIOError(f"{e} The half-made project {name} couldn't be removed, so delete it in "
                                    "Frame.io.") from e
             raise
-        return {"id": p["id"], "url": p.get("view_url"), "folders": len(folders)}
+        return {"id": p["id"], "url": p.get("view_url"), "folders": len(folders), "existing": False}
+
+    def fill_project(self, project_id: str, folders: list[str]) -> dict:
+        """Add the folders an existing project (made by hand, or partly) doesn't have yet; nothing else changes.
+        Folder names match ignoring case. {"folders": how many were added, "existing": True, ...}"""
+        c = self.cfg()
+        acc, ws = c["account_id"], c["workspace_id"]
+        p = next((x for x in self.projects(acc, ws, fresh=True) if x.get("id") == project_id), None)
+        if not p or not p.get("root_folder_id"):
+            raise FrameIOError("The Frame.io project isn't there any more.")
+        try:
+            added = self._make_folders(acc, p["root_folder_id"], folders, look=True)
+        except FrameIOError as e:
+            raise FrameIOError(f"{e} Folders added before that were kept; nothing else in {p.get('name')} was "
+                               "changed.") from e
+        return {"id": p["id"], "url": p.get("view_url"), "folders": added, "existing": True, "name": p.get("name")}
+
+    def _make_folders(self, acc: str, root_id: str, folders: list[str], look: bool) -> int:
+        """Make folders ("A", "A/B", parents first) under root_id; with look, ones already there are kept and
+        not made again. How many were made."""
+        ids = {"": root_id}
+        kids: dict[str, dict[str, str]] = {}  # folder id -> {lower-case name: id} of the folders in it
+        made = 0
+        for rel in folders:
+            parent, _, leaf = rel.rpartition("/")
+            pid = ids.get(parent)
+            if pid is None:
+                raise FrameIOError(f"Frame.io didn't make the folder {parent}.")
+            if look:
+                if pid not in kids:
+                    kids[pid] = {(x.get("name") or "").strip().lower(): x["id"]
+                                 for x in self._all(f"/v4/accounts/{acc}/folders/{pid}/children")
+                                 if x.get("type") == "folder" and x.get("id")}
+                have = kids[pid].get(leaf.strip().lower())
+                if have:
+                    ids[rel] = have
+                    continue
+            self.sleep(FOLDER_GAP)
+            f = self.request("POST", f"/v4/accounts/{acc}/folders/{pid}/folders",
+                             {"data": {"name": leaf}}).get("data") or {}
+            if not f.get("id"):
+                raise FrameIOError(f"Frame.io didn't make the folder {rel}.")
+            ids[rel] = f["id"]
+            kids[f["id"]] = {}  # new, so empty: no need to look inside
+            made += 1
+        return made
 
     def delete_project(self, project_id: str) -> None:
         c = self.cfg()
